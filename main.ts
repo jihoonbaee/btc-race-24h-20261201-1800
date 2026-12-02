@@ -1,9 +1,27 @@
+/**
+ * BTC 24h strategy.
+ *
+ * Core trend hold + clip scalping + grid/pace sell.
+ *
+ * Params:
+ *   - grid sell 0.63%
+ *   - pace gate +8bps
+ *   - pace gap 32
+ *   - core 600
+ *   - trail 200bps
+ *   - clip 35/25/12
+ *   - band 950/200
+ *   - max pos 950
+ *   - slippage 150
+ */
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 const QUOTE_SCALE = 6n;
 const USDC = 1_000_000n;
 const MIN_ORDER = 100n * USDC;
+const BPS = 10_000;
+const BPS_BIG = BigInt(BPS);
 
 const GRID_SELL_BPS = 63;
 const GRID_BUY_BPS = 30;
@@ -24,9 +42,15 @@ const CLIP_STOP_BPS = 25;
 const CLIP_TIME = 12;
 const MAX_POS = 950n * USDC;
 const GRID_SELL_NOTIONAL = 110n * USDC;
+const GRID_MIN_POS = 500n * USDC;
+const GRID_EFF_MAX = 0.3;
+const GRID_ANCHOR_AGE = 5;
 const PACE_HIGH = 950n * USDC;
 const PACE_LOW = 200n * USDC;
 const SLIPPAGE_BPS = 150;
+const RET_SHORT = 10;
+const CLOSES_CAP = 181;
+const CORE_EXIT_SEQ_INIT = -1_000_000;
 
 type PendingKind = 'core-start' | 'core-add' | 'core-exit' | 'grid-buy' | 'grid-sell' | 'pace-buy' | 'pace-sell' | 'clip-exit';
 
@@ -46,7 +70,7 @@ class Strategy {
   private coreActive = false;
   private corePeak = 0n;
   private lastCoreAdd = 0n;
-  private coreExitSeq = -1000000;
+  private coreExitSeq = CORE_EXIT_SEQ_INIT;
   private clip: Clip | null = null;
 
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
@@ -61,13 +85,13 @@ class Strategy {
     }
     const close = BigInt(bar.c);
     this.closes.push(close);
-    if (this.closes.length > 181) this.closes.shift();
+    if (this.closes.length > CLOSES_CAP) this.closes.shift();
 
     this.processFills(batch);
     const pos = state.positions.get(SYMBOL);
     const qty = pos?.qty ?? 0n;
     const positionValue = state.value(SYMBOL, qty, close);
-    const ret10 = this.change(10);
+    const ret10 = this.change(RET_SHORT);
     const retFast = this.change(TREND_FAST);
     const retSlow = this.change(TREND_SLOW);
     const efficiency = this.efficiencyRatio();
@@ -76,13 +100,13 @@ class Strategy {
     if (this.pending.size > 0) return [];
 
     if (this.coreActive && qty > 0n && this.corePeak > 0n &&
-        close * 10_000n <= this.corePeak * BigInt(10_000 - CORE_TRAIL_BPS)) {
+        close * BPS_BIG <= this.corePeak * BigInt(BPS - CORE_TRAIL_BPS)) {
       return [this.sellAll(state, qty, 'core-exit')];
     }
 
     if (this.clip !== null && qty > 0n) {
-      const targetHit = close * 10_000n >= this.clip.entryPrice * BigInt(10_000 + CLIP_TARGET_BPS);
-      const stopHit = close * 10_000n <= this.clip.entryPrice * BigInt(10_000 - CLIP_STOP_BPS);
+      const targetHit = close * BPS_BIG >= this.clip.entryPrice * BigInt(BPS + CLIP_TARGET_BPS);
+      const stopHit = close * BPS_BIG <= this.clip.entryPrice * BigInt(BPS - CLIP_STOP_BPS);
       const timeHit = batch.seq - this.clip.entrySeq >= CLIP_TIME;
       if (targetHit || stopHit || timeHit) return [this.sellClip(state, qty)];
     }
@@ -90,8 +114,8 @@ class Strategy {
     const coreReady = !this.coreActive && batch.seq - this.coreExitSeq >= CORE_COOLDOWN &&
       retFast !== null && retSlow !== null && efficiency !== null &&
       efficiency > EFF_MIN &&
-      close * 10_000n > retFast * BigInt(10_000 + CORE_FAST_BPS) &&
-      close * 10_000n > retSlow * BigInt(10_000 + CORE_SLOW_BPS);
+      close * BPS_BIG > retFast * BigInt(BPS + CORE_FAST_BPS) &&
+      close * BPS_BIG > retSlow * BigInt(BPS + CORE_SLOW_BPS);
     if (coreReady) {
       const gap = CORE_TARGET > positionValue ? CORE_TARGET - positionValue : 0n;
       if (gap >= MIN_ORDER) {
@@ -106,7 +130,7 @@ class Strategy {
     }
 
     if (this.coreActive && this.lastCoreAdd > 0n &&
-        close * 10_000n >= this.lastCoreAdd * BigInt(10_000 + CORE_ADD_BPS) &&
+        close * BPS_BIG >= this.lastCoreAdd * BigInt(BPS + CORE_ADD_BPS) &&
         positionValue + MIN_ORDER <= MAX_POS) {
       const amount = this.buyAmount(state, positionValue, MIN_ORDER);
       if (amount >= MIN_ORDER) return [this.buy(amount, 'core-add')];
@@ -114,11 +138,11 @@ class Strategy {
 
     if (this.coreActive && efficiency !== null && this.anchorPrice > 0n) {
       const anchorAge = batch.seq - this.anchorSeq;
-      if (close * 10_000n >= this.anchorPrice * BigInt(10_000 + GRID_SELL_BPS) &&
-          positionValue > 500n * USDC && efficiency < 0.3 && anchorAge >= 5) {
+      if (close * BPS_BIG >= this.anchorPrice * BigInt(BPS + GRID_SELL_BPS) &&
+          positionValue > GRID_MIN_POS && efficiency < GRID_EFF_MAX && anchorAge >= GRID_ANCHOR_AGE) {
         return [this.sellNotional(state, qty, GRID_SELL_NOTIONAL, 'grid-sell')];
       }
-      if (close * 10_000n <= this.anchorPrice * BigInt(10_000 - GRID_BUY_BPS) &&
+      if (close * BPS_BIG <= this.anchorPrice * BigInt(BPS - GRID_BUY_BPS) &&
           positionValue + MIN_ORDER <= MAX_POS) {
         const amount = this.buyAmount(state, positionValue, MIN_ORDER);
         if (amount >= MIN_ORDER) return [this.buy(amount, 'grid-buy')];
@@ -130,7 +154,7 @@ class Strategy {
         return [this.sellNotional(state, qty, GRID_SELL_NOTIONAL, 'pace-sell')];
       }
       if (positionValue < MAX_POS && ret10 !== null &&
-          close * 10_000n > ret10 * BigInt(10_000 + PACE_GATE_BPS)) {
+          close * BPS_BIG > ret10 * BigInt(BPS + PACE_GATE_BPS)) {
         const amount = this.buyAmount(state, positionValue, MIN_ORDER);
         if (amount >= MIN_ORDER) return [this.buy(amount, 'pace-buy')];
       } else if (positionValue > PACE_LOW) {
